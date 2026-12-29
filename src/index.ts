@@ -1,4 +1,8 @@
-import { connect, createKeychainStore } from "@kud/qobuz"
+import {
+  connect,
+  createKeychainStore,
+  readNowPlayingTrackId,
+} from "@kud/qobuz"
 import { sendMediaKey } from "@kud/macos-media-keys"
 import { createNowPlayingBridge } from "@kud/macos-nowplaying-bridge"
 import { readFile } from "node:fs/promises"
@@ -8,26 +12,37 @@ import { createInterface } from "node:readline"
 import { errorMessage, isAuthError, LOGIN_COMMAND, openClient } from "./client.js"
 import { createErrorReporter } from "./errors.js"
 import { install, uninstall } from "./launchd.js"
+import {
+  initialState,
+  isStale,
+  stateAfterWrite,
+  type PlaybackState,
+  type Position,
+} from "./playback.js"
 
 const PLAYER_STATE_PATH = join(
   homedir(),
   "Library/Application Support/Qobuz/player-0.json",
 )
-const POLL_INTERVAL_MS = 3000
+const POLL_INTERVAL_MS = 500
+const RETRY_DELAY_MS = 3000
 
 // The whole @kud/qobuz suite (CLI, bridge, …) shares one Keychain entry — the
 // default service "qobuz" — so logging in through any of them connects them all.
 const store = createKeychainStore()
 
 // @kud/qobuz resolves the track but not playback position; read it straight
-// from the player state file (player.position.value is milliseconds).
-const readElapsedSeconds = async (): Promise<number> => {
+// from the player state file (player.data.position.value is milliseconds).
+const readPosition = async (): Promise<Position | undefined> => {
   try {
-    const state = JSON.parse(await readFile(PLAYER_STATE_PATH, "utf8"))
-    const player = state?.player?.data ?? state?.player ?? {}
-    return (player?.position?.value ?? 0) / 1000
+    const file = JSON.parse(await readFile(PLAYER_STATE_PATH, "utf8"))
+    const player = file?.player?.data ?? file?.player
+    const { value, timestamp } = player?.position ?? {}
+    return typeof value === "number" && typeof timestamp === "number"
+      ? { value, timestamp }
+      : undefined
   } catch {
-    return 0
+    return undefined
   }
 }
 
@@ -104,29 +119,78 @@ const run = async () => {
   // Surface polling failures (e.g. a token expiring mid-run) in the log, once
   // per distinct error rather than every POLL_INTERVAL_MS.
   const pollErrors = createErrorReporter((message) => console.error(message))
-  let lastTrackId: number | undefined
-  const tick = async () => {
-    let track: Awaited<ReturnType<typeof client.nowPlaying>>
-    try {
-      track = await client.nowPlaying()
-    } catch (error) {
-      pollErrors.report(errorMessage(error))
-      return
+  type Track = NonNullable<Awaited<ReturnType<typeof client.nowPlaying>>>
+  let track: Track | undefined
+  let position: Position | undefined
+  let state: PlaybackState = "paused"
+  let busy = false
+  let retryAt = 0
+
+  // The local file is checked often; the API is called only on a track change.
+  const poll = async () => {
+    const now = Date.now()
+    const trackId = await readNowPlayingTrackId()
+    let changed = false
+
+    if (trackId !== undefined && trackId !== track?.id && now >= retryAt) {
+      try {
+        const first = track === undefined
+        track = await client.tracks.get(trackId)
+        pollErrors.clear()
+        const current = await readPosition()
+        state = first && current ? initialState(current, now) : "playing"
+        position = current
+        changed = true
+        console.log(`now playing → ${track.title} — ${track.artist?.name ?? "?"}`)
+      } catch (error) {
+        retryAt = now + RETRY_DELAY_MS
+        pollErrors.report(errorMessage(error))
+        return
+      }
     }
-    pollErrors.clear()
-    if (!track || track.id === lastTrackId) return
-    lastTrackId = track.id
+    if (!track) return
+
+    const next = await readPosition()
+    if (
+      next &&
+      (next.timestamp !== position?.timestamp || next.value !== position.value)
+    ) {
+      const result = position
+        ? stateAfterWrite(position, next, state)
+        : { state, seeked: true }
+      if (result.state !== state || result.seeked) changed = true
+      state = result.state
+      position = next
+    } else if (position && state === "playing" && isStale(position, Date.now())) {
+      state = "paused"
+      changed = true
+    }
+    if (!changed) return
+
+    const sinceWrite =
+      position && state === "playing"
+        ? Math.max(0, Date.now() - position.timestamp)
+        : 0
     bridge.update({
       title: track.title,
       artist: track.artist?.name,
       album: track.album?.title,
       artworkUrl: track.album?.image?.large ?? track.album?.image?.small,
       duration: track.duration,
-      elapsed: await readElapsedSeconds(),
-      rate: 1,
-      state: "playing",
+      elapsed: ((position?.value ?? 0) + sinceWrite) / 1000,
+      rate: state === "playing" ? 1 : 0,
+      state,
     })
-    console.log(`now playing → ${track.title} — ${track.artist?.name ?? "?"}`)
+  }
+
+  const tick = async () => {
+    if (busy) return
+    busy = true
+    try {
+      await poll()
+    } finally {
+      busy = false
+    }
   }
 
   const shutdown = () => {
